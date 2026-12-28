@@ -1,0 +1,756 @@
+diff --git a/backend/internal/codexeval/model.go b/backend/internal/codexeval/model.go
+index 8099c76..f61e3c2 100644
+--- a/backend/internal/codexeval/model.go
++++ b/backend/internal/codexeval/model.go
+@@ -151,8 +151,13 @@ func executeModel(ctx context.Context, auth credential, model string, body any,
+ 			err = retryableError{err}
+ 		}
+ 	}()
++	result.Answer, err = modelAnswer(out)
++	return result, status, err
++}
++
++func modelAnswer(out responseBody) (string, error) {
+ 	if !out.completed() {
+-		return result, status, fmt.Errorf("模型响应未完成（%s）：%s", out.Status, out.Error)
++		return "", fmt.Errorf("模型响应未完成（%s）：%s", out.Status, out.Error)
+ 	}
+ 	var answer strings.Builder
+ 	for _, item := range out.Output {
+@@ -164,14 +169,14 @@ func executeModel(ctx context.Context, auth credential, model string, body any,
+ 			}
+ 		}
+ 	}
+-	result.Answer = answer.String()
+-	if strings.TrimSpace(result.Answer) == "" {
++	text := answer.String()
++	if strings.TrimSpace(text) == "" {
+ 		if slices.ContainsFunc(out.Output, func(item responseItem) bool { return strings.HasSuffix(item.Type, "_call") }) {
+-			return result, status, fmt.Errorf("模型调用了工具，没有直接回答")
++			return text, fmt.Errorf("模型调用了工具，没有直接回答")
+ 		}
+-		return result, status, fmt.Errorf("模型未返回文本")
++		return text, fmt.Errorf("模型未返回文本")
+ 	}
+-	return result, status, nil
++	return text, nil
+ }
+ 
+ type responseItem struct {
+diff --git a/backend/internal/codexeval/user_check.go b/backend/internal/codexeval/user_check.go
+new file mode 100644
+index 0000000..666bca1
+--- /dev/null
++++ b/backend/internal/codexeval/user_check.go
+@@ -0,0 +1,133 @@
++package codexeval
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"net/http"
++	"strings"
++	"time"
++)
++
++type UserCheckRequest struct {
++	Type   string `json:"type"`
++	Model  string `json:"model"`
++	Effort string `json:"effort"`
++}
++
++func (r *UserCheckRequest) Validate() error {
++	r.Model = strings.TrimSpace(r.Model)
++	if !validModelName(r.Model, true) {
++		return errors.New("Invalid model name")
++	}
++	if r.Type != "candy" && r.Type != "fingerprint" {
++		return errors.New("Invalid evaluation type")
++	}
++	if r.Type == "fingerprint" && r.Effort != "" {
++		return errors.New("Fingerprint evaluation uses the model's default reasoning effort")
++	}
++	switch r.Effort {
++	case "", "none", "minimal", "low", "medium", "high", "xhigh", "max":
++		return nil
++	default:
++		return errors.New("Invalid reasoning effort")
++	}
++}
++
++type UserCheckResult struct {
++	Type         string   `json:"type"`
++	Answer       string   `json:"answer,omitempty"`
++	Correct      *bool    `json:"correct,omitempty"`
++	Decision     string   `json:"decision,omitempty"`
++	Prediction   string   `json:"prediction,omitempty"`
++	ModelMatch   *bool    `json:"model_match,omitempty"`
++	Probability  *float64 `json:"probability,omitempty"`
++	UsedOutputs  int      `json:"used_outputs"`
++	TotalOutputs int      `json:"total_outputs"`
++	DurationMS   int64    `json:"duration_ms"`
++}
++
++type UserCheckSender func(context.Context, []byte, http.Header) ([]byte, error)
++
++// RunUserCheck evaluates replies from the user's gateway route without recording administrator state.
++func RunUserCheck(ctx context.Context, req UserCheckRequest, installation string, send UserCheckSender) (UserCheckResult, error) {
++	started := time.Now()
++	result := UserCheckResult{Type: req.Type, TotalOutputs: 1}
++	if req.Type == "candy" {
++		answer, err := userCheckAnswer(ctx, req, installation, "", candyPrompt, answerTimeout, send)
++		if err != nil {
++			return result, err
++		}
++		correct := hasStandalone21(answer)
++		result.Answer, result.Correct = truncate(answer, 4000), &correct
++		result.UsedOutputs = 1
++		result.DurationMS = time.Since(started).Milliseconds()
++		return result, nil
++	}
++
++	challenges := fingerprintChallenges()
++	result.TotalOutputs = len(challenges)
++	replies := make([]fingerprintReply, 0, len(challenges))
++	var probeErr error
++	for _, challenge := range challenges {
++		answer, err := userCheckAnswer(ctx, req, installation, challenge.Instructions, challenge.Prompt, challengeTimeout, send)
++		if err != nil {
++			if len(replies) == 0 || ctx.Err() != nil {
++				return result, err
++			}
++			// Stop on a gateway failure so the remaining samples cannot incur redundant charges.
++			probeErr = err
++			break
++		}
++		if len(answer) > fingerprintMaxText {
++			answer = ""
++		}
++		replies = append(replies, prepareFingerprint(answer, challenge.ExpectedCount))
++	}
++	attribution, err := analyzeFingerprint(replies)
++	if err != nil {
++		return result, err
++	}
++	result.DurationMS = time.Since(started).Milliseconds()
++	if attribution == nil {
++		if probeErr != nil {
++			return result, probeErr
++		}
++		result.Decision = "no_valid_outputs"
++		return result, nil
++	}
++	result.UsedOutputs = attribution.Used
++	result.Decision = attribution.Decision
++	if attribution.Prediction != "" {
++		result.Prediction = attribution.PredictionName
++		if result.Prediction == "" {
++			result.Prediction = attribution.Prediction
++		}
++		match := fingerprintModelID(req.Model, deepseekFlash) == fingerprintModelID(attribution.Prediction, deepseekFlash)
++		result.ModelMatch, result.Probability = &match, attribution.Probability
++	}
++	return result, nil
++}
++
++func userCheckAnswer(ctx context.Context, req UserCheckRequest, installation, instructions, prompt string, limit time.Duration, send UserCheckSender) (string, error) {
++	ctx, cancel := context.WithTimeout(ctx, limit)
++	defer cancel()
++	body, headers := codexTurn(installation, req.Model, req.Effort, instructions, textPart("user.text", userProvenance, prompt))
++	encoded, err := json.Marshal(body)
++	if err != nil {
++		return "", err
++	}
++	stream, err := send(ctx, encoded, headers)
++	if ctx.Err() != nil {
++		return "", ctx.Err()
++	}
++	if err != nil {
++		return "", err
++	}
++	out, err := readResponseStream(bytes.NewReader(stream))
++	if err != nil {
++		return "", err
++	}
++	return modelAnswer(out)
++}
+diff --git a/backend/internal/server/router.go b/backend/internal/server/router.go
+index 210b1c1..3c0231d 100644
+--- a/backend/internal/server/router.go
++++ b/backend/internal/server/router.go
+@@ -132,6 +132,7 @@ func registerRoutes(
+ 	// 注册各模块路由
+ 	routes.RegisterAuthRoutes(v1, h, jwtAuth, auditLog, redisClient, settingService, panelRateLimiter)
+ 	routes.RegisterUserRoutes(v1, h, jwtAuth, auditLog, settingService, panelRateLimiter)
++	routes.RegisterUserCodexEvalRoutes(v1, r, jwtAuth, settingService, panelRateLimiter, apiKeyService, cfg)
+ 	routes.RegisterModelPlazaRoutes(v1, h, optionalJWTAuth, settingService, panelRateLimiter)
+ 	routes.RegisterAdminRoutes(v1, h, adminAuth, auditLog, stepUpAuth, settingService, panelRateLimiter)
+ 	routes.RegisterMCPRoutes(v1, h, auditLog, stepUpAuth, settingService, panelRateLimiter, cfg.CORS.AllowedOrigins, redisClient)
+diff --git a/backend/internal/server/routes/codex_eval_user.go b/backend/internal/server/routes/codex_eval_user.go
+new file mode 100644
+index 0000000..147b0e9
+--- /dev/null
++++ b/backend/internal/server/routes/codex_eval_user.go
+@@ -0,0 +1,141 @@
++package routes
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"io"
++	"net/http"
++	"net/url"
++	"strconv"
++
++	"github.com/Wei-Shaw/sub2api/internal/codexeval"
++	"github.com/Wei-Shaw/sub2api/internal/config"
++	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
++	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
++	"github.com/Wei-Shaw/sub2api/internal/service"
++	"github.com/gin-gonic/gin"
++)
++
++func RegisterUserCodexEvalRoutes(v1 *gin.RouterGroup, gateway http.Handler, jwtAuth middleware.JWTAuthMiddleware,
++	settings *service.SettingService, limiter *middleware.PanelRateLimiter, keys *service.APIKeyService, cfg *config.Config,
++) {
++	v1.POST("/user/codex-eval", gin.HandlerFunc(jwtAuth), middleware.BackendModeUserGuard(settings), limiter.Global(), limiter.Heavy(), func(c *gin.Context) {
++		subject, ok := middleware.GetAuthSubjectFromContext(c)
++		if !ok {
++			response.Unauthorized(c, "Login required")
++			return
++		}
++		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4096)
++		var req struct {
++			codexeval.UserCheckRequest
++			KeyID int64 `json:"api_key_id"`
++		}
++		if err := c.ShouldBindJSON(&req); err != nil || req.KeyID <= 0 {
++			response.BadRequest(c, "A valid API key ID and test configuration are required")
++			return
++		}
++		if err := req.Validate(); err != nil {
++			response.BadRequest(c, err.Error())
++			return
++		}
++		key, err := keys.GetByID(c.Request.Context(), req.KeyID)
++		if err != nil {
++			response.ErrorFrom(c, err)
++			return
++		}
++		if key == nil || key.UserID != subject.UserID {
++			response.ErrorFrom(c, service.ErrAPIKeyNotFound)
++			return
++		}
++		c.Header("Cache-Control", "no-store")
++		installation := "sub2api-user-key:" + strconv.FormatInt(key.ID, 10)
++		result, err := codexeval.RunUserCheck(c.Request.Context(), req.UserCheckRequest, installation,
++			func(ctx context.Context, body []byte, headers http.Header) ([]byte, error) {
++				return dispatchCodexEvalProbe(ctx, c.Request, gateway, cfg, key.Key, body, headers)
++			})
++		if err != nil {
++			if c.Request.Context().Err() != nil {
++				return
++			}
++			status := http.StatusBadGateway
++			var gatewayErr codexEvalGatewayError
++			switch {
++			case errors.Is(err, context.DeadlineExceeded):
++				status = http.StatusGatewayTimeout
++			case errors.As(err, &gatewayErr):
++				switch int(gatewayErr) {
++				case http.StatusUnauthorized, http.StatusForbidden:
++					status = http.StatusForbidden
++				case http.StatusBadRequest, http.StatusPaymentRequired, http.StatusNotFound, http.StatusTooManyRequests, http.StatusServiceUnavailable:
++					status = int(gatewayErr)
++				}
++			}
++			response.Error(c, status, http.StatusText(status))
++			return
++		}
++		response.Success(c, result)
++	})
++}
++
++func dispatchCodexEvalProbe(ctx context.Context, browser *http.Request, gateway http.Handler, cfg *config.Config,
++	key string, body []byte, headers http.Header,
++) ([]byte, error) {
++	const path = "/v1/responses"
++	request := browser.Clone(ctx)
++	request.Method = http.MethodPost
++	request.URL = &url.URL{Path: path}
++	request.RequestURI = path
++	request.Body = io.NopCloser(bytes.NewReader(body))
++	request.ContentLength = int64(len(body))
++	request.TransferEncoding, request.GetBody, request.Trailer = nil, nil, nil
++	// Do not carry the panel JWT, cookies or unrelated browser headers into the gateway.
++	request.Header = headers
++	ipHeaders := append(cfg.ForwardedClientIPSettings().Headers, "X-Forwarded-For", "X-Real-Ip", "Cf-Connecting-Ip")
++	for _, name := range ipHeaders {
++		name = http.CanonicalHeaderKey(name)
++		if _, reserved := headers[name]; reserved || name == "Cookie" || name == "Authorization" || name == "X-Api-Key" {
++			continue
++		}
++		if values := browser.Header.Values(name); len(values) != 0 {
++			request.Header[name] = values
++		}
++	}
++	// Keep the actual caller's client identity for gateway access rules.
++	request.Header.Set("User-Agent", browser.UserAgent())
++	request.Header.Del("Originator")
++	request.Header.Set("Authorization", "Bearer "+key)
++	writer := &codexEvalGatewayWriter{header: make(http.Header), status: http.StatusOK}
++	gateway.ServeHTTP(writer, request)
++	if writer.status != http.StatusOK {
++		return nil, codexEvalGatewayError(writer.status)
++	}
++	if writer.overflow {
++		return nil, errors.New("Evaluation response exceeded the size limit")
++	}
++	return writer.body.Bytes(), nil
++}
++
++type codexEvalGatewayError int
++
++func (e codexEvalGatewayError) Error() string { return http.StatusText(int(e)) }
++
++type codexEvalGatewayWriter struct {
++	header   http.Header
++	status   int
++	body     bytes.Buffer
++	overflow bool
++}
++
++func (w *codexEvalGatewayWriter) Header() http.Header    { return w.header }
++func (w *codexEvalGatewayWriter) WriteHeader(status int) { w.status = status }
++func (w *codexEvalGatewayWriter) Flush()                 {}
++
++func (w *codexEvalGatewayWriter) Write(p []byte) (int, error) {
++	const maxResponseSize = 8 << 20
++	if w.overflow || len(p) > maxResponseSize-w.body.Len() {
++		w.overflow = true
++		return 0, errors.New("Evaluation response exceeded the size limit")
++	}
++	return w.body.Write(p)
++}
+diff --git a/frontend/src/components/layout/AppSidebar.vue b/frontend/src/components/layout/AppSidebar.vue
+index 83b6ce0..eec0de8 100644
+--- a/frontend/src/components/layout/AppSidebar.vue
++++ b/frontend/src/components/layout/AppSidebar.vue
+@@ -741,6 +741,7 @@ function buildSelfNavItems(withDashboard: boolean): NavItem[] {
+   }
+   items.push(
+     { path: '/keys', label: t('nav.apiKeys'), icon: KeyIcon },
++    codexCheckNavItem.value,
+     { path: '/batch-image', label: t('nav.batchImage'), icon: BatchImageIcon, hideInSimpleMode: true, featureFlag: flagBatchImageAccess },
+     { path: '/usage', label: t('nav.usage'), icon: ChartIcon, hideInSimpleMode: true },
+     ...channelNavItems(),
+@@ -761,6 +762,12 @@ function buildSelfNavItems(withDashboard: boolean): NavItem[] {
+   return items
+ }
+ 
++const codexCheckNavItem = computed((): NavItem => ({
++  path: '/codex-check',
++  label: t('nav.codexCheck'),
++  icon: EvaluationIcon
++}))
++
+ // finalizeNav 合并三重过滤：featureFlag 过滤 + simple 模式过滤。
+ function finalizeNav(items: NavItem[]): NavItem[] {
+   const visible = applyFeatureFlags(items)
+@@ -866,6 +873,7 @@ const adminNavItems = computed((): NavItem[] => {
+     const filtered = visible.filter(item => !item.hideInSimpleMode)
+     if (flagChannelMonitor()) filtered.push(monitor)
+     filtered.push({ path: '/keys', label: t('nav.apiKeys'), icon: KeyIcon })
++    filtered.push(codexCheckNavItem.value)
+     filtered.push(...applyFeatureFlags(channelNavItems()))
+     if (flagMCP()) filtered.push({ path: '/settings/mcp', label: t('mcp.title'), icon: MCPIcon })
+     filtered.push({ path: '/admin/settings', label: t('nav.settings'), icon: CogIcon })
+diff --git a/frontend/src/i18n/locales/en/common.ts b/frontend/src/i18n/locales/en/common.ts
+index dafff2b..93b3b42 100644
+--- a/frontend/src/i18n/locales/en/common.ts
++++ b/frontend/src/i18n/locales/en/common.ts
+@@ -161,11 +161,51 @@ export default {
+     }
+   },
+ 
++  codexCheck: {
++    key: 'API key',
++    chooseKey: 'Select an API key',
++    noKeys: 'Create an active API key to run a check.',
++    manageKeys: 'Go to API keys',
++    loadKeysFailed: 'Could not load your API keys.',
++    retry: 'Retry',
++    model: 'Model ID',
++    modelHint: 'Enter a model ID available to the selected key.',
++    test: 'Test',
++    candy: 'Candy test',
++    fingerprint: 'Model fingerprint',
++    reasoningEffort: 'Reasoning effort',
++    defaultEffort: 'Model default',
++    candyHint: 'Sends one reasoning question using your API key. Standard usage charges apply.',
++    fingerprintHint: 'Sends up to three number-sequence challenges using your API key. Standard usage charges apply.',
++    run: 'Run check',
++    running: 'Waiting for the model. This can take several minutes.',
++    cancelled: 'Check cancelled.',
++    correct: 'The candy answer was correct',
++    incorrect: 'The candy answer was incorrect',
++    noValidOutputs: 'The model returned no valid number sequences',
++    unrecognizedSequence: 'The sequences did not match the language model patterns in the reference set',
++    modelMatch: 'Closest match is consistent with the selected model',
++    modelMismatch: 'Closest match differs from the selected model',
++    closestMatch: 'Closest match in the reference set',
++    validOutputs: 'Valid responses',
++    probability: 'Attribution probability',
++    elapsed: 'Time elapsed',
++    seconds: '{seconds} s',
++    referenceHint: 'The result estimates similarity within the reference set. Repeat checks can yield different results.',
++    invalidRequest: 'Check the model ID and reasoning effort for this key.',
++    keyUnavailable: 'This key or model is unavailable. Check your key and its group permissions.',
++    paymentRequired: 'Check your remaining balance or subscription.',
++    rateLimited: 'The request limit was reached. Wait before trying again.',
++    timedOut: 'The model did not finish before the check timed out.',
++    failed: 'The gateway did not return a usable response. Check whether the model supports Responses API requests.'
++  },
++
+   // Navigation
+   nav: {
+     dashboard: 'Dashboard',
+     announcements: 'Announcements',
+     apiKeys: 'API Keys',
++    codexCheck: 'Codex Model Check',
+     batchImage: 'Batch Images',
+     usage: 'Usage',
+     redeem: 'Redeem',
+diff --git a/frontend/src/i18n/locales/zh/common.ts b/frontend/src/i18n/locales/zh/common.ts
+index ff3146b..be07d24 100644
+--- a/frontend/src/i18n/locales/zh/common.ts
++++ b/frontend/src/i18n/locales/zh/common.ts
+@@ -161,11 +161,51 @@ export default {
+     }
+   },
+ 
++  codexCheck: {
++    key: 'API 密钥',
++    chooseKey: '请选择 API 密钥',
++    noKeys: '创建一个可用的 API 密钥后即可检测。',
++    manageKeys: '前往 API 密钥',
++    loadKeysFailed: '无法加载你的 API 密钥。',
++    retry: '重试',
++    model: '模型 ID',
++    modelHint: '输入所选密钥可以调用的模型 ID。',
++    test: '检测方式',
++    candy: '糖果测试',
++    fingerprint: '模型指纹',
++    reasoningEffort: '推理强度',
++    defaultEffort: '模型默认',
++    candyHint: '使用你的密钥发送一道推理题，按正常 API 用量计费。',
++    fingerprintHint: '使用你的密钥最多发送三道数字序列题，按正常 API 用量计费。',
++    run: '开始检测',
++    running: '正在等待模型回答，可能需要几分钟。',
++    cancelled: '已取消检测。',
++    correct: '糖果题答对了',
++    incorrect: '糖果题答错了',
++    noValidOutputs: '模型未返回有效的数字序列',
++    unrecognizedSequence: '数字序列与参考库中的语言模型特征不符',
++    modelMatch: '最接近的模型与所选模型一致',
++    modelMismatch: '最接近的模型与所选模型不一致',
++    closestMatch: '参考库中最接近的模型',
++    validOutputs: '有效回答',
++    probability: '归因概率',
++    elapsed: '耗时',
++    seconds: '{seconds} 秒',
++    referenceHint: '结果反映与参考库中模型的相似程度，多次检测可能得到不同结果。',
++    invalidRequest: '请检查模型 ID 和所选推理强度是否可用。',
++    keyUnavailable: '密钥或模型不可用，请检查密钥状态及分组权限。',
++    paymentRequired: '请检查剩余余额或订阅额度。',
++    rateLimited: '已达到请求限制，请稍后重试。',
++    timedOut: '模型未能在检测时限内完成回答。',
++    failed: '网关未返回可用结果，请检查模型是否支持 Responses API。'
++  },
++
+   // Navigation
+   nav: {
+     dashboard: '仪表盘',
+     announcements: '公告',
+     apiKeys: 'API 密钥',
++    codexCheck: 'Codex 降智检测',
+     batchImage: '批量生图',
+     usage: '使用记录',
+     redeem: '兑换',
+diff --git a/frontend/src/router/index.ts b/frontend/src/router/index.ts
+index 88bb6ca..4aa382c 100644
+--- a/frontend/src/router/index.ts
++++ b/frontend/src/router/index.ts
+@@ -215,6 +215,17 @@ const routes: RouteRecordRaw[] = [
+       descriptionKey: 'keys.description'
+     }
+   },
++  {
++    path: '/codex-check',
++    name: 'UserCodexCheck',
++    component: () => import('@/views/user/CodexCheckView.vue'),
++    meta: {
++      requiresAuth: true,
++      requiresAdmin: false,
++      title: 'Codex Model Check',
++      titleKey: 'nav.codexCheck'
++    }
++  },
+   {
+     path: '/batch-image',
+     name: 'BatchImageGuide',
+diff --git a/frontend/src/views/user/CodexCheckView.vue b/frontend/src/views/user/CodexCheckView.vue
+new file mode 100644
+index 0000000..bf3eb71
+--- /dev/null
++++ b/frontend/src/views/user/CodexCheckView.vue
+@@ -0,0 +1,246 @@
++<template>
++  <AppLayout>
++    <div class="mx-auto max-w-3xl space-y-5">
++      <h1 class="text-2xl font-semibold text-gray-900 dark:text-white">{{ t('nav.codexCheck') }}</h1>
++
++      <div v-if="loadingKeys" class="card p-5 text-sm text-gray-600 dark:text-dark-300" role="status">
++        {{ t('common.loading') }}
++      </div>
++      <div v-else-if="keysFailed || !keys.length" class="card space-y-3 p-5">
++        <p v-if="keysFailed" class="text-sm text-red-600 dark:text-red-400" role="alert">
++          {{ t('codexCheck.loadKeysFailed') }}
++        </p>
++        <p v-else class="text-sm text-gray-600 dark:text-dark-300">{{ t('codexCheck.noKeys') }}</p>
++        <button v-if="keysFailed" type="button" class="btn btn-secondary" @click="loadKeys">
++          {{ t('codexCheck.retry') }}
++        </button>
++        <RouterLink v-else to="/keys" class="btn btn-primary">{{ t('codexCheck.manageKeys') }}</RouterLink>
++      </div>
++      <form v-else class="card space-y-5 p-5 sm:p-6" @submit.prevent="runCheck">
++        <fieldset :disabled="running" class="grid min-w-0 gap-4 sm:grid-cols-2">
++          <div class="min-w-0">
++            <label for="codex-check-key" class="input-label">{{ t('codexCheck.key') }}</label>
++            <select id="codex-check-key" v-model="keyId" class="input" required>
++              <option :value="null" disabled>{{ t('codexCheck.chooseKey') }}</option>
++              <option v-for="key in keys" :key="key.id" :value="key.id">
++                {{ key.group ? key.name + ' · ' + key.group : key.name }}
++              </option>
++            </select>
++          </div>
++          <div class="min-w-0">
++            <label for="codex-check-model" class="input-label">{{ t('codexCheck.model') }}</label>
++            <input
++              id="codex-check-model"
++              v-model.trim="model"
++              class="input"
++              maxlength="200"
++              autocomplete="off"
++              spellcheck="false"
++              aria-describedby="codex-check-model-hint"
++              required
++            />
++            <p id="codex-check-model-hint" class="input-hint">{{ t('codexCheck.modelHint') }}</p>
++          </div>
++          <div>
++            <label for="codex-check-type" class="input-label">{{ t('codexCheck.test') }}</label>
++            <select id="codex-check-type" v-model="testType" class="input" aria-describedby="codex-check-cost">
++              <option value="candy">{{ t('codexCheck.candy') }}</option>
++              <option value="fingerprint">{{ t('codexCheck.fingerprint') }}</option>
++            </select>
++          </div>
++          <div v-if="testType === 'candy'">
++            <label for="codex-check-effort" class="input-label">{{ t('codexCheck.reasoningEffort') }}</label>
++            <select id="codex-check-effort" v-model="effort" class="input">
++              <option value="">{{ t('codexCheck.defaultEffort') }}</option>
++              <option v-for="level in REASONING_EFFORT_LEVELS" :key="level" :value="level">{{ level }}</option>
++            </select>
++          </div>
++        </fieldset>
++        <p id="codex-check-cost" class="text-sm text-gray-600 dark:text-dark-300">
++          {{ t(testType === 'candy' ? 'codexCheck.candyHint' : 'codexCheck.fingerprintHint') }}
++        </p>
++        <div class="flex flex-wrap items-center gap-3">
++          <button type="submit" class="btn btn-primary" :disabled="running || !keyId || !model">
++            {{ t('codexCheck.run') }}
++          </button>
++          <button v-if="running" type="button" class="btn btn-secondary" @click="cancelCheck">
++            {{ t('common.cancel') }}
++          </button>
++          <p v-if="running || cancelled" class="text-sm text-gray-600 dark:text-dark-300" role="status">
++            {{ t(running ? 'codexCheck.running' : 'codexCheck.cancelled') }}
++          </p>
++        </div>
++        <p v-if="errorKey" class="text-sm text-red-600 dark:text-red-400" role="alert">{{ t(errorKey) }}</p>
++      </form>
++
++      <section v-if="result" class="card space-y-4 p-5 sm:p-6" aria-live="polite">
++        <h2 class="text-lg font-semibold text-gray-900 dark:text-white">{{ resultTitle }}</h2>
++        <dl class="flex flex-wrap gap-x-6 gap-y-3 text-sm">
++          <div v-if="result.prediction">
++            <dt class="text-gray-500 dark:text-dark-400">{{ t('codexCheck.closestMatch') }}</dt>
++            <dd class="font-medium text-gray-900 dark:text-white">{{ result.prediction }}</dd>
++          </div>
++          <div v-if="result.type === 'fingerprint'">
++            <dt class="text-gray-500 dark:text-dark-400">{{ t('codexCheck.validOutputs') }}</dt>
++            <dd class="font-medium text-gray-900 dark:text-white">{{ result.used_outputs }} / {{ result.total_outputs }}</dd>
++          </div>
++          <div v-if="result.probability != null">
++            <dt class="text-gray-500 dark:text-dark-400">{{ t('codexCheck.probability') }}</dt>
++            <dd class="font-medium text-gray-900 dark:text-white">
++              {{ n(result.probability, { style: 'percent', maximumFractionDigits: 1 }) }}
++            </dd>
++          </div>
++          <div>
++            <dt class="text-gray-500 dark:text-dark-400">{{ t('codexCheck.elapsed') }}</dt>
++            <dd class="font-medium text-gray-900 dark:text-white">
++              {{ t('codexCheck.seconds', { seconds: (result.duration_ms / 1000).toFixed(1) }) }}
++            </dd>
++          </div>
++        </dl>
++        <p v-if="result.answer" class="whitespace-pre-wrap break-words text-sm text-gray-700 dark:text-dark-200">
++          {{ result.answer }}
++        </p>
++        <p v-if="result.type === 'fingerprint'" class="text-sm text-gray-600 dark:text-dark-300">
++          {{ t('codexCheck.referenceHint') }}
++        </p>
++      </section>
++    </div>
++  </AppLayout>
++</template>
++
++<script setup lang="ts">
++import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
++import { useI18n } from 'vue-i18n'
++import { keysAPI } from '@/api'
++import { apiClient } from '@/api/client'
++import AppLayout from '@/components/layout/AppLayout.vue'
++import { REASONING_EFFORT_LEVELS } from '@/constants/channel'
++
++type CheckType = 'candy' | 'fingerprint'
++
++interface KeyOption {
++  id: number
++  name: string
++  group?: string
++}
++
++interface CheckResult {
++  type: CheckType
++  answer?: string
++  correct?: boolean
++  decision?: 'partial' | 'not_model' | 'no_valid_outputs'
++  prediction?: string
++  model_match?: boolean
++  probability?: number
++  used_outputs: number
++  total_outputs: number
++  duration_ms: number
++}
++
++const { t, n } = useI18n()
++const keys = ref<KeyOption[]>([])
++const loadingKeys = ref(true)
++const keysFailed = ref(false)
++const keyId = ref<number | null>(null)
++const model = ref('')
++const testType = ref<CheckType>('candy')
++const effort = ref('')
++const running = ref(false)
++const cancelled = ref(false)
++const errorKey = ref('')
++const result = ref<CheckResult>()
++let keyRequest: AbortController | undefined
++let checkRequest: AbortController | undefined
++
++const resultTitle = computed(() => {
++  const current = result.value
++  if (!current) return ''
++  if (current.type === 'candy') return t(current.correct ? 'codexCheck.correct' : 'codexCheck.incorrect')
++  if (current.decision === 'no_valid_outputs') return t('codexCheck.noValidOutputs')
++  if (current.decision === 'not_model') return t('codexCheck.unrecognizedSequence')
++  return t(current.model_match ? 'codexCheck.modelMatch' : 'codexCheck.modelMismatch')
++})
++
++async function loadKeys() {
++  keyRequest?.abort()
++  const controller = new AbortController()
++  keyRequest = controller
++  loadingKeys.value = true
++  keysFailed.value = false
++  try {
++    const options: KeyOption[] = []
++    let page = 1
++    let pages = 1
++    while (page <= pages) {
++      const items = await keysAPI.list(page, 100, { status: 'active' }, { signal: controller.signal })
++      if (controller.signal.aborted) return
++      options.push(...items.items.map(key => ({ id: key.id, name: key.name, group: key.group?.name })))
++      pages = items.pages
++      page += 1
++    }
++    keys.value = options
++    keyId.value = options.length === 1 ? options[0].id : null
++  } catch {
++    if (!controller.signal.aborted) keysFailed.value = true
++  } finally {
++    if (!controller.signal.aborted) loadingKeys.value = false
++  }
++}
++
++async function runCheck() {
++  if (running.value || keyId.value == null || !model.value) return
++  const controller = new AbortController()
++  checkRequest = controller
++  result.value = undefined
++  errorKey.value = ''
++  cancelled.value = false
++  running.value = true
++  try {
++    const { data } = await apiClient.post<CheckResult>('/user/codex-eval', {
++      api_key_id: keyId.value,
++      model: model.value,
++      type: testType.value,
++      effort: testType.value === 'candy' ? effort.value : ''
++    }, { signal: controller.signal, timeout: 11 * 60_000 })
++    if (!controller.signal.aborted) result.value = data
++  } catch (error) {
++    if (!controller.signal.aborted) errorKey.value = checkErrorKey(error)
++  } finally {
++    if (checkRequest === controller) {
++      checkRequest = undefined
++      running.value = false
++    }
++  }
++}
++
++function checkErrorKey(error: unknown) {
++  const status = (error as { status?: number } | null)?.status
++  switch (status) {
++    case 400: return 'codexCheck.invalidRequest'
++    case 402: return 'codexCheck.paymentRequired'
++    case 403:
++    case 404: return 'codexCheck.keyUnavailable'
++    case 429: return 'codexCheck.rateLimited'
++    case 504: return 'codexCheck.timedOut'
++    default: return 'codexCheck.failed'
++  }
++}
++
++function cancelCheck() {
++  checkRequest?.abort()
++  cancelled.value = true
++}
++
++watch([keyId, model, testType, effort], () => {
++  result.value = undefined
++  errorKey.value = ''
++  cancelled.value = false
++}, { flush: 'sync' })
++
++onMounted(loadKeys)
++onBeforeUnmount(() => {
++  keyRequest?.abort()
++  checkRequest?.abort()
++  checkRequest = undefined
++})
++</script>

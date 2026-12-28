@@ -249,7 +249,7 @@ def source(root, workspace, tag):
     tree = workspace / "source"
     run(["git", "clone", "--depth", "1", "--branch", tag, UPSTREAM, tree], workspace)
     run(["git", "checkout", "--detach", f"refs/tags/{tag}"], tree)
-    apply_patches(tree, plugins)
+    apply_patches(tree, [*plugins, root / "overrides" / "codex-candy-eval"])
 
 
 def server(workspace, tag, target):

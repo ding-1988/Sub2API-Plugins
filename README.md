@@ -14,6 +14,10 @@
 | [sub2api-mistral-provider](https://github.com/Nanboom233/sub2api-mistral-provider) | Mistral 平台支持（vibe_http / vibe_acp / payg）、限流回退与额度展示 |
 | [sub2api-plugin-template](https://github.com/Nanboom233/sub2api-plugin-template) | 创建新插件的模板 |
 
+## Codex 降智检测
+
+登录后在侧栏打开「Codex 降智检测」，选择自己的 API 密钥，输入可调用的模型 ID，运行糖果测试或模型指纹检测。检测使用 Responses API，按站点的常规 API 用量计费。
+
 ## Installation
 
 在本仓库的 [Actions](../../actions/workflows/build.yml) 中，打开一次成功的 `Build` 运行，按运行安装器的主机平台下载对应文件。
@@ -118,7 +122,7 @@ git submodule update --init --recursive
 python3 scripts/build.py
 ```
 
-构建需要联网下载上游源码和依赖。脚本会自动下载 Sub2API，按插件路径和补丁文件名顺序应用插件补丁，构建前端，并默认运行测试，随后编译服务器和安装器。任一补丁应用失败或测试失败，构建都会失败。
+构建需要联网下载上游源码和依赖。脚本会下载 Sub2API，依次应用子模块补丁和主仓库的 Codex 用户端补丁，再构建前端、运行测试并编译服务器和安装器。任一补丁应用失败或测试失败，构建都会失败。
 
 未设置 `UPSTREAM_TAG` 时，脚本使用上游最新正式 Release 的 tag。如需构建指定版本，设置 `UPSTREAM_TAG`：
 
@@ -138,6 +142,8 @@ dist/build/<os>-<arch>/sub2api-plugins-installer-<upstream_tag>-<os>-<arch>
 本仓库的构建与安装器代码采用 [MIT 许可证](LICENSE)。
 
 随产物提供的 Sub2API 和插件代码保留各自的许可证。原始许可证文本位于 [licenses/](licenses/)。
+
+Codex 用户端补丁随 [codex-candy-eval](https://github.com/Nanboom233/codex-candy-eval) 使用 LGPL-3.0-or-later 许可证。
 
 ## Credits
 
